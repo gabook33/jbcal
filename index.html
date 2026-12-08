@@ -109,6 +109,7 @@
             </select>
           </label>
           <div class="cs-row">버전 <span class="cs-ver"><span data-ver></span> <span id="verState"></span></span></div>
+          <div class="cs-row" id="syncRow" hidden>기기 저장본 <span class="cs-ver" id="syncState"></span></div>
           <div class="cs-btns"><button type="button" class="link-btn" id="updCheck">새 버전 확인</button><button type="button" class="link-btn" id="viewReset" hidden>보기 설정 기본값으로</button></div>
           <label class="cs-row">이 기기 알림 <input type="checkbox" id="notifChk"></label>
           <div class="cs-btns" id="notifMore" hidden><button type="button" class="link-btn" id="notifTest">시험 알림</button><button type="button" class="link-btn" id="notifCals">캘린더별 알림 끄기…</button></div>
@@ -229,6 +230,16 @@
           <input type="date" name="eDate" required><input type="time" name="eTime" step="300">
         </div>
         <label class="row">반복 <select name="repeat" aria-label="반복"></select></label>
+        <div class="rep-custom" id="edRepCustom" hidden>
+          <div class="row"><span>간격</span>
+            <span class="rc-in"><input type="number" name="rcInterval" min="1" max="99" value="1" inputmode="numeric" aria-label="반복 간격"><select name="rcFreq" aria-label="반복 단위"><option value="DAILY">일마다</option><option value="WEEKLY">주마다</option><option value="MONTHLY">개월마다</option><option value="YEARLY">년마다</option></select></span>
+          </div>
+          <div class="row" id="rcDaysRow"><span>요일</span>
+            <span class="rc-wd" id="rcDays" role="group" aria-label="반복 요일"></span>
+          </div>
+          <label class="row" id="rcMonthRow">날짜 <select name="rcMonthly" aria-label="매월 반복 날짜"></select></label>
+          <p class="ed-sub rc-warn" id="rcWarn" hidden>구글에서 만든 특수 반복 규칙입니다. 여기서 고치면 이 편집기로 만든 규칙으로 바뀝니다.</p>
+        </div>
         <div class="row rep-end" id="edRepEnd" hidden>
           <span>끝</span>
           <span class="rep-end-in">
@@ -336,6 +347,7 @@
   <dialog class="ask" id="ask" aria-labelledby="askTitle"></dialog>
 
   <div class="toast" id="toast" hidden></div>
+  <div class="off-bar" id="offBar" role="status" hidden></div>
   <div class="upd-bar" id="updBar" role="alert" hidden><span id="updMsg">새 버전이 있습니다</span><button type="button" id="updApply">새 버전 적용</button><button type="button" class="x" id="updLater" aria-label="나중에">✕</button></div>
   <script type="module" src="js/app.js"></script>
 </body>

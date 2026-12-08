@@ -1149,3 +1149,98 @@ body.is-dragging { cursor: grabbing; user-select: none; }
   .upd-bar { font-size: 16px; padding: 11px 10px 11px 18px; }
   .upd-bar button { font-size: 16px; padding: 8px 14px; }
 }
+
+/* ---------- 2026-12-08 v18: 반복 사용자 지정 편집기 · 좁은 폭 시간 칸 · 그리드 할 일 · DayTicker · 오프라인 ---------- */
+/* 반복 사용자 지정: 간격 + 단위, 요일 단추, 매월 날짜 방식 */
+.rep-custom { border-top: var(--hair) solid var(--line); }
+.rep-custom .row:first-child { border-top: 0; }
+.rc-in { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.row .rc-in input[type=number] { width: 64px; flex: none; text-align: center; }
+.row .rc-in select { flex: 1; min-width: 0; }
+.rc-wd { display: flex; gap: 4px; flex-wrap: wrap; min-width: 0; }
+.rc-d { width: 34px; height: 34px; border-radius: 50%; background: var(--grouped); color: var(--text); font-size: calc(14px * var(--fs, 1)); font-weight: 600; flex: none; }
+.rc-d.sun { color: #e5484d; }
+.rc-d.sat { color: #3b82f6; }
+.rc-d[aria-pressed=true] { background: var(--accent); color: #fff; }
+.rc-warn { color: #b45309; }
+
+/* 시작·종료 줄: 날짜·시각 칸이 줄 밖으로 넘치지 않게(좁으면 시각이 다음 줄로 내려간다) */
+.row.two { grid-template-columns: 56px minmax(0, 1fr) auto; }
+.row.two input { min-width: 0; }
+.row.two input[type=time] { width: auto; } /* 「오후 04:00」+ 시계 단추가 다 보이는 너비(날짜 칸이 줄어든다) */
+@media (max-width: 480px) {
+  .editor form { padding: 10px; }
+  .ed-group { padding: 0 12px; }
+  .row.two { display: flex; flex-wrap: wrap; align-items: center; column-gap: 6px; row-gap: 6px; }
+  .row.two > span { flex: 0 0 40px; }
+  .row.two input[type=date] { flex: 1 1 0; width: auto; min-width: 124px; }
+  .row.two input[type=time] { flex: 0 0 auto; width: auto; min-width: 0; }
+  .row.two input::-webkit-calendar-picker-indicator { margin: 0 0 0 2px; padding: 0; width: 14px; height: 14px; }
+  .row.two input::-webkit-datetime-edit { padding: 0; }
+  .row.two input[type=time][hidden] { display: none; }
+  .row.two input { padding: 6px; }
+  .row { grid-template-columns: 48px minmax(0, 1fr); }
+  .row.rep-end { grid-template-columns: 48px minmax(0, 1fr); }
+  .rc-d { width: 32px; height: 32px; }
+}
+
+/* 일·주·월 그리드의 할 일: 작은 체크 상자 + 제목 한 줄(종일 줄·월 칸 위쪽) */
+.g-task { grid-template-columns: 14px minmax(0, 1fr); column-gap: 4px; padding: 1px 4px; margin: 1px 2px; border-radius: 4px; font-size: calc(12px * var(--fs, 1)); line-height: 16px; color: var(--text); background: color-mix(in srgb, var(--c, #3a87f2) 10%, transparent); }
+.g-task .tsk-box { width: 11px; height: 11px; border-width: 1.5px; border-radius: 3px; }
+.g-task.done .tsk-box::after { border-width: 0 1.5px 1.5px 0; }
+.g-task .tsk-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
+.g-task .tsk-meta { display: none; }
+.g-task.over .tsk-title { color: var(--now); }
+.g-task.done { opacity: .6; }
+.g-task:hover { background: color-mix(in srgb, var(--c, #3a87f2) 18%, transparent); }
+.g-more { display: block; font-size: calc(11px * var(--fs, 1)); color: var(--muted); padding: 0 6px; }
+.mv-cell .g-task { position: relative; z-index: 1; }
+
+/* DayTicker: 휴대폰에서 달력을 접으면 나오는 가로 날짜 띠 */
+.dtk { display: none; }
+@media (max-width: 760px) {
+  .ticker:not(.expanded) .tk-wd, .ticker:not(.expanded) .tk-clip { display: none; }
+  .ticker:not(.expanded) .dtk {
+    display: grid; grid-auto-flow: column; grid-auto-columns: calc(100% / 7); overflow-x: auto; overflow-y: hidden;
+    scroll-snap-type: x mandatory; scrollbar-width: none; touch-action: pan-x; overscroll-behavior-x: contain; margin: 0 -4px;
+  }
+  .dtk::-webkit-scrollbar { display: none; }
+  .dtk-day {
+    scroll-snap-align: start; position: relative; display: flex; flex-direction: column; align-items: center;
+    height: calc(140px + 24px * (var(--fs, 1) - 1)); padding: 2px 0 4px; border-radius: 10px; font-variant-numeric: tabular-nums; color: var(--text);
+  }
+  .dtk-day.sun .dtk-w, .dtk-day.sun .dtk-n { color: #e5484d; }
+  .dtk-day.sat .dtk-w { color: var(--m-blue); }
+  .dtk-day.first { box-shadow: inset 1px 0 0 var(--line); border-radius: 0 10px 10px 0; }
+  .dtk-w { font-size: calc(12px * var(--fs, 1)); color: var(--muted); line-height: 16px; white-space: nowrap; }
+  .dtk-day.first .dtk-w { color: var(--m-red); font-weight: 700; }
+  .dtk-n { font-size: calc(18px * var(--fs, 1)); line-height: 30px; width: 30px; height: 30px; border-radius: 50%; text-align: center; letter-spacing: -.02em; }
+  .dtk-day.today .dtk-n { color: var(--m-blue); font-weight: 700; }
+  .dtk-day.sel .dtk-n { background: var(--m-sel); color: var(--m-sel-ink); font-weight: 700; }
+  .dtk-day.sel.today .dtk-n { background: var(--m-blue); color: #fff; }
+  .dtk-day.sel { background: var(--m-band); }
+  .dtk-ads { display: flex; flex-direction: column; gap: 2px; width: 78%; height: 8px; margin-top: 3px; }
+  .dtk-ad { display: block; height: 3px; border-radius: 2px; }
+  /* 시간 축(06–24시): 알약은 그 시각 자리에, 길이만큼 */
+  .dtk-tl { position: relative; flex: 1; width: 78%; margin-top: 2px; border-radius: 4px;
+    background: repeating-linear-gradient(to bottom, transparent 0, transparent calc(100% / 3 - 1px), var(--line-soft) calc(100% / 3 - 1px), var(--line-soft) calc(100% / 3)); }
+  .dtk-p { position: absolute; width: 6px; min-height: 5px; border-radius: 3px; }
+  .dtk-p.past { opacity: .45; }
+  .dtk-now { position: absolute; left: -3px; right: -3px; height: 2px; margin-top: -1px; background: var(--now, #e5484d); border-radius: 1px; }
+  .dtk-tk { display: flex; gap: 2px; height: 7px; margin-top: 3px; }
+  .dtk-tk i { width: 6px; height: 6px; border: 1.5px solid; border-radius: 2px; box-sizing: border-box; }
+}
+
+/* 오프라인 표시: 위쪽 가운데 작은 회색 띠(저장본을 보여 주는 중) */
+.off-bar {
+  position: fixed; left: 0; right: 0; margin: 0 auto; width: max-content; max-width: 94vw; z-index: 79;
+  bottom: 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center;
+  background: #3a3a3c; color: #f2f2f7; padding: 6px 14px; border-radius: 12px; box-shadow: var(--shadow); font-size: 13px;
+}
+.off-bar b { font-weight: 800; }
+.off-bar b::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #ff9f0a; margin-right: 6px; vertical-align: 1px; }
+.off-bar span { color: #c7c7cc; }
+.off-bar .btn.small { background: #fff; color: #1c1c1e; border: 0; padding: 4px 10px; border-radius: 8px; font-weight: 700; }
+@media (max-width: 760px) {
+  .off-bar { bottom: calc(max(12px, env(safe-area-inset-bottom) - 5px) + 64px); font-size: 14px; }
+}

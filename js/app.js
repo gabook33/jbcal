@@ -15,6 +15,7 @@ import { tasksForDay, groupTasks } from './tasks.js';
 import { ruleOf, buildRRule, describeRule, presetRule, presetOf, REPEAT_OPTIONS } from './recur.js';
 import { APP_VERSION } from './version.js';
 import { colorVars } from './contrast.js';
+import { cacheGet, cachePut, cacheClear } from './cache.js';
 
 /* ---------- 준비 ---------- */
 
@@ -93,6 +94,9 @@ const S = {
   defDur: +(localStorage.getItem(K_DUR) || 60),
   weekNum: localStorage.getItem(K_WKNUM) === '1',
   templates: jget(K_TPL, []),
+  sync: {}, // 캘린더별 동기화 표 {id: {token, from, to, at}}
+  offline: null, // 오프라인 표시: null | 'offline' | 'auth'
+  dtkFrom: null, // 가로 날짜 띠(DayTicker) 첫날
 };
 // 옛 「목록」 보기 값은 데스크톱에서 월 보기로(목록은 L 키로 계속 쓸 수 있다)
 
@@ -198,28 +202,130 @@ function viewRange(view = effView(), cursor = S.cursor) {
   return [S.listFrom, S.listFrom + S.listDays * DAY]; // list
 }
 
+// 받는 중에 들어온 다른 그리기는 그 받기가 끝날 때까지 기다린다(먼저 끝난 그리기가 옛 자료로 덮지 않게)
+let evInflight = null;
 async function ensureEvents(force = false) {
+  while (evInflight) await evInflight.catch(() => {});
+  const p = loadEvents(force);
+  evInflight = p;
+  try { await p; } finally { if (evInflight === p) evInflight = null; }
+}
+async function loadEvents(force = false) {
   const today = startOfDay(Date.now());
   const [vs, ve] = viewRange();
   anchorMini();
   const cm = sow(startOfMonth(S.cursor));
   const ms = Math.min(S.mcFrom, cm);
   const me = Math.max(S.mcFrom + S.mcWeeks * WEEK, cm + 42 * DAY);
-  const from = Math.min(vs, ms, today);
-  const to = Math.max(ve, me, today + 15 * DAY, (S.selDay ?? today) + 22 * DAY);
+  let from = Math.min(vs, ms, today);
+  let to = Math.max(ve, me, today + 15 * DAY, (S.selDay ?? today) + 22 * DAY);
+  // 휴대폰 위 가로 날짜 띠(DayTicker) 범위
+  if (mq.matches && S.dtkFrom != null) { from = Math.min(from, S.dtkFrom); to = Math.max(to, S.dtkFrom + DTK_SPAN * DAY); }
   const L = S.loaded;
-  if (!force && L && L.from <= from && L.to >= to) return;
-  const f = addMonths(startOfMonth(from), -1);
-  const t = addMonths(startOfMonth(to), 2);
+  const covered = L && L.from <= from && L.to >= to;
+  if (!force && covered) return;
+  // 오프라인·로그인 끊김: 네트워크를 건너뛰고 저장본 그대로
+  if (useGoogle && S.events.length && (!navigator.onLine || !getToken())) { setOffline(!navigator.onLine ? 'offline' : 'auth'); return; }
+  // 범위가 그대로면 같은 범위로 변경분만 받는다(syncToken). 범위를 벗어나면 넉넉히 다시 잡아 전체를 받는다
+  const f = covered ? L.from : addMonths(startOfMonth(from), -1);
+  const t = covered ? L.to : addMonths(startOfMonth(to), 2);
   try {
-    if (!S.cals.length) { S.cals = await S.store.calendars(); paintCals(); }
-    S.events = await S.store.events(S.cals, f, t);
+    if (!S.cals.length || (useGoogle && Date.now() - (S.calsAt || 0) > 30 * 60e3)) {
+      S.cals = await S.store.calendars();
+      S.calsAt = Date.now();
+      paintCals();
+    }
+    if (S.store.syncEvents) await syncAll(f, t, force === 'full');
+    else S.events = await S.store.events(S.cals, f, t);
     S.loaded = { from: f, to: t, at: Date.now() };
+    if (navigator.onLine) setOffline(null);
     hideBanner();
+    saveCache();
   } catch (err) {
+    // 네트워크가 끊긴 것이면(저장본이 있을 때) 오류 띠 대신 오프라인 표시
+    if (useGoogle && S.events.length && isNetErr(err)) { setOffline('offline'); return; }
     handleError(err);
   }
 }
+
+/* ---------- 오프라인 저장본(IndexedDB) + 변경분 동기화(syncToken) ---------- */
+// S.sync = {캘린더 id: {token, from, to, at}}. 범위가 같고 토큰이 있으면 바뀐 것만 받는다.
+// 410(토큰 만료)·범위 바뀜·반복 일정 저장 뒤(full)·하루 지난 토큰은 그 캘린더를 범위 전체로 다시 받는다.
+const CACHE_KEY = 'google';
+const isNetErr = (err) => err instanceof TypeError || !navigator.onLine;
+async function syncAll(from, to, full = false) {
+  const ids = new Set(S.cals.map((c) => c.id));
+  const next = {};
+  const byCal = new Map();
+  let nFull = 0;
+  let nInc = 0;
+  let nChg = 0;
+  for (const e of S.events) if (ids.has(e.calendarId)) (byCal.get(e.calendarId) || byCal.set(e.calendarId, []).get(e.calendarId)).push(e);
+  await Promise.all(S.cals.map(async (cal) => {
+    const prev = S.sync[cal.id];
+    const st = !full && prev && Date.now() - (prev.at || 0) < DAY ? prev : null;
+    const r = await S.store.syncEvents(cal, from, to, st);
+    let list;
+    if (r.full) { list = r.items; nFull++; } else {
+      nInc++;
+      nChg += r.changed.length + r.removed.length;
+      // 바뀐 일정은 바꿔 끼우고(범위 밖으로 옮긴 것은 빼고), 지운 일정은 뺀다. 반복 원본이 지워졌으면 그 회차도 모두
+      const gone = new Set([...r.removed, ...r.changed.map((e) => e.id)]);
+      list = (byCal.get(cal.id) || []).filter((e) => !gone.has(e.id) && !(e.recurringEventId && r.removed.includes(e.recurringEventId)));
+      list.push(...r.changed.filter((e) => e.end > from && e.start < to));
+    }
+    byCal.set(cal.id, list);
+    next[cal.id] = { token: r.token, from, to, at: r.full || !prev ? Date.now() : prev.at, n: r.full ? list.length : (r.changed.length + r.removed.length) };
+  }));
+  S.sync = next;
+  S.events = [...byCal.entries()].filter(([id]) => ids.has(id)).flatMap(([, l]) => l);
+  S.lastSync = { at: Date.now(), full: nFull, inc: nInc, changes: nChg };
+}
+let cacheTimer = 0;
+/** 저장본 쓰기(잠깐 모아서 한 번에) */
+function saveCache() {
+  if (!useGoogle) return;
+  clearTimeout(cacheTimer);
+  cacheTimer = setTimeout(() => {
+    if (!S.loaded || !S.cals.length) return;
+    cachePut(CACHE_KEY, {
+      v: 1, at: Date.now(), cals: S.cals.map(({ origColor, ...c }) => ({ ...c, color: origColor ?? c.color })), calsAt: S.calsAt || 0,
+      events: S.events, loaded: S.loaded, sync: S.sync, lastSync: S.lastSync || null,
+      tasks: S.tasksState === 'ok' ? S.tasks : null, taskLists: S.tasksState === 'ok' ? S.taskLists : null,
+    });
+  }, 400);
+}
+/** 저장본 읽기: 앱을 열자마자 화면에 보일 자료 */
+async function loadCache() {
+  if (!useGoogle) return false;
+  const c = await cacheGet(CACHE_KEY);
+  if (!c || c.v !== 1 || !c.cals?.length) return false;
+  S.cals = c.cals;
+  S.calsAt = c.calsAt || 0;
+  paintCals();
+  S.events = c.events || [];
+  S.loaded = c.loaded ? { ...c.loaded, at: 0 } : null; // at 0: 열면 곧 변경분을 받는다
+  S.sync = c.sync || {};
+  S.cachedAt = c.at;
+  if (c.tasks) { S.tasks = c.tasks; S.taskLists = c.taskLists || []; S.tasksState = 'ok'; S.tasksAt = 0; S.tasksCached = true; }
+  return true;
+}
+/** 오프라인 표시: null(온라인) | 'offline'(인터넷 끊김) | 'auth'(로그인 끊김, 저장본 표시 중) */
+function setOffline(kind) {
+  S.offline = kind;
+  const el = $('#offBar');
+  el.hidden = !kind;
+  if (!kind) return;
+  const at = S.loaded?.at || S.cachedAt;
+  const p = at ? P(at) : null;
+  const when = p ? `${p.m + 1}/${p.d} ${fmtTime(at)}` : '';
+  el.title = '인터넷이 끊겨 이 기기에 저장해 둔 일정을 보여 줍니다. 다시 연결되면 바뀐 것만 받아 옵니다.';
+  el.innerHTML = kind === 'offline'
+    ? `<b>오프라인</b><span>${useGoogle ? `저장본${when ? ` · ${esc(when)}` : ''}` : '데모 일정은 이 기기에 있습니다'}</span>`
+    : `<b>저장본 표시 중</b><span>로그인이 끊겼습니다</span><button type="button" class="btn small" data-act="login">다시 연결</button>`;
+}
+addEventListener('offline', () => { if (!S.needsLogin) setOffline('offline'); });
+addEventListener('online', () => { if (S.offline === 'offline') { setOffline(null); if (!S.needsLogin) render({ refetch: true }); } });
 
 function visibleEvents(from, to) {
   return S.events
@@ -232,6 +338,7 @@ function visibleEvents(from, to) {
 /** 할 일 불러오기. 권한이 없거나(이전에 연결한 기기) Tasks API 가 꺼져 있으면 상태만 바꾸고 일정 화면은 그대로 둔다 */
 async function ensureTasks(force = false) {
   if (S.needsLogin) return;
+  if (useGoogle && S.tasksCached && (!navigator.onLine || !getToken())) return; // 오프라인: 저장본 그대로
   if (useGoogle && !hasTasksScope()) { S.tasksState = 'need-scope'; return; }
   if (!force && S.tasksAt && (S.tasksState === 'ok' || Date.now() - S.tasksAt < 60e3)) return;
   S.tasksAt = Date.now();
@@ -241,6 +348,8 @@ async function ensureTasks(force = false) {
     S.taskLists = lists;
     S.tasks = tasks;
     S.tasksState = 'ok';
+    S.tasksCached = true;
+    saveCache();
   } catch (err) {
     if (err instanceof ScopeError) S.tasksState = 'need-scope';
     else if (err instanceof ApiDisabledError) S.tasksState = 'disabled';
@@ -267,11 +376,12 @@ function handleError(err) {
 /* ---------- 렌더링 ---------- */
 
 let renderSeq = 0;
-async function render({ refetch = false } = {}) {
+async function render({ refetch = false, noFetch = false } = {}) {
   const seq = ++renderSeq;
   document.body.classList.toggle('needs-login', S.needsLogin);
   if (S.needsLogin) { renderWelcome(); renderChrome(); return; }
-  await Promise.all([ensureEvents(refetch), ensureTasks(refetch)]);
+  // noFetch: 저장본을 곧바로 그린다(앱을 열 때). refetch: true = 변경분, 'full' = 범위 전체 다시
+  if (!noFetch) await Promise.all([ensureEvents(refetch), ensureTasks(!!refetch)]);
   if (seq !== renderSeq) return;
   renderChrome();
   renderMini();
@@ -289,6 +399,12 @@ async function render({ refetch = false } = {}) {
 
 function renderChrome() {
   const view = effView();
+  // 설정 「기기 저장본」: 일정 수 · 마지막으로 받은 때(변경분/전체)
+  $('#syncRow').hidden = !useGoogle || !S.loaded;
+  if (useGoogle && S.loaded) {
+    const ls = S.lastSync;
+    $('#syncState').textContent = `일정 ${S.events.length}개${ls ? ` · ${fmtTime(ls.at)} ${ls.full ? (ls.inc ? `전체 ${ls.full}·변경분 ${ls.inc}` : '전체') : `변경분 ${ls.changes}건`}` : ''}${S.offline ? ' · 오프라인' : ''}`;
+  }
   document.querySelectorAll('#viewSeg button').forEach((b) => b.classList.toggle('on', b.dataset.view === S.view));
   const mv = $('#mViewBtn');
   mv.classList.toggle('on', view !== 'list');
@@ -466,14 +582,114 @@ function renderTicker() {
     rows += `<div class="tk-row${d0InWeek(sel, gs + w * 7 * DAY) ? ' cur' : ''}">${cells}</div>`;
   }
   const selRow = Math.min(Math.max(Math.floor((sow(sel) - gs) / (7 * DAY)), 0), TK_WEEKS - 1);
+  // 접힌 상태에서 보이는 가로 날짜 띠(DayTicker)를 그리기 전 스크롤 자리
+  const keep = S.dtkKeep ?? dtkFirstDay();
+  S.dtkKeep = null;
   el.innerHTML = `
     <div class="tk-wd">${WD.map((w, i) => `<span class="${[(i === 0 || i === 6) && 'wkend', i === tdow && 'tdow'].filter(Boolean).join(' ')}">${w}</span>`).join('')}</div>
     <div class="tk-clip"><div class="tk-grid">${rows}</div></div>
+    ${dayTickerHTML()}
     <button class="tk-grab" id="tkGrab" aria-label="${S.tickerOpen ? '달력 접기' : '달력 펼치기'}"><i></i></button>`;
   el.style.setProperty('--weeks', TK_WEEKS);
   el.style.setProperty('--row', selRow);
   el.classList.toggle('expanded', S.tickerOpen);
+  placeDayTicker(keep);
+  el.querySelector('.dtk')?.addEventListener('scroll', onDtkScroll, { passive: true });
   syncTickerHead();
+}
+
+/* ---------- DayTicker: 휴대폰 위 가로 날짜 띠(달력을 접었을 때) ----------
+   하루 한 칸(화면에 7칸), 좌우로 밀어 날짜를 넘긴다. 칸마다 그날 일정을 시각 자리(06–24시)에 세로 알약으로,
+   종일 일정은 위쪽 가는 막대, 안 끝낸 할 일은 아래 작은 네모로 보인다. 누르면 그날로 간다 */
+const DTK_H0 = 6; // 띠 시간 축 시작(시)
+const DTK_H1 = 24;
+const DTK_SPAN = 12 * 7; // 한 번에 그리는 날 수
+function anchorDtk() {
+  const sel = startOfDay(S.cursor);
+  const inside = S.dtkFrom != null && sel >= S.dtkFrom + 7 * DAY && sel < S.dtkFrom + (DTK_SPAN - 7) * DAY;
+  // 고른 날이 바뀌었는데 범위 끝에 걸리면 그 날 둘레로 다시 잡는다(사용자가 밀어 둔 범위는 그대로)
+  if (S.dtkFrom == null || (sel !== S.dtkSel && !inside)) S.dtkFrom = sow(sel) - 4 * WEEK;
+}
+function dayTickerHTML() {
+  if (!mq.matches) return '';
+  anchorDtk();
+  const now = Date.now();
+  const today = startOfDay(now);
+  const sel = startOfDay(S.cursor);
+  const span = (DTK_H1 - DTK_H0) * 60;
+  let cells = '';
+  for (let i = 0; i < DTK_SPAN; i++) {
+    const d = S.dtkFrom + i * DAY;
+    const p = P(d);
+    const evs = visibleEvents(d, d + DAY);
+    const ads = evs.filter((e) => e.allDay || e.start < d);
+    const laid = layoutDay(evs.filter((e) => !ads.includes(e)).map((ev) => {
+      const s = Math.min(Math.max((ev.start - d) / 60e3 - DTK_H0 * 60, 0), span - 20);
+      const end = Math.min(Math.max((ev.end - d) / 60e3 - DTK_H0 * 60, s + 20), span);
+      return { ev, s, end, e: end };
+    }));
+    const pills = laid.map(({ ev, s, end, col, n }) => `<i class="dtk-p${ev.end < now ? ' past' : ''}" style="background:${colorOf(ev)};top:${(s / span * 100).toFixed(2)}%;height:${((end - s) / span * 100).toFixed(2)}%;left:calc(50% + ${(col - (n - 1) / 2) * 8 - 3}px)"></i>`).join('');
+    const bars = ads.slice(0, 2).map((e) => `<i class="dtk-ad" style="background:${colorOf(e)}"></i>`).join('');
+    const tks = tasksShown() ? S.tasks.filter((t) => t.due === d && !t.done).slice(0, 3) : [];
+    const nowMark = d === today ? `<i class="dtk-now" style="top:${(Math.min(Math.max((now - d) / 60e3 - DTK_H0 * 60, 0), span) / span * 100).toFixed(2)}%"></i>` : '';
+    const label = `${p.m + 1}월 ${p.d}일 ${WD[p.dow]}요일${evs.length ? `, 일정 ${evs.length}개` : ''}${tks.length ? `, 할 일 ${tks.length}개` : ''}`;
+    const cls = ['dtk-day', d === today && 'today', d === sel && 'sel', p.dow === 0 && 'sun', p.dow === 6 && 'sat', p.d === 1 && 'first'].filter(Boolean).join(' ');
+    cells += `<button class="${cls}" data-day="${dayKey(d)}" aria-label="${label}">
+      <span class="dtk-w">${p.d === 1 ? `${p.m + 1}월` : WD[p.dow]}</span><span class="dtk-n">${p.d}</span>
+      <span class="dtk-ads">${bars}</span><span class="dtk-tl">${pills}${nowMark}</span>
+      <span class="dtk-tk">${tks.map(() => `<i style="border-color:${taskColor()}"></i>`).join('')}</span></button>`;
+  }
+  return `<div class="dtk" role="group" aria-label="날짜 띠: 좌우로 밀어 날짜 넘기기">${cells}</div>`;
+}
+/** 띠 맨 왼쪽에 보이는 날(다시 그려도 그 자리를 지키려고) */
+function dtkFirstDay() {
+  const c = $('#ticker .dtk');
+  if (!c || !c.clientWidth) return null;
+  const w = c.clientWidth / 7;
+  return S.dtkFrom + Math.round(c.scrollLeft / w) * DAY;
+}
+/** 띠 스크롤 자리: 고른 날이 그대로면 보던 자리, 새로 고른 날이 안 보이면 그 날이 든 주가 처음부터 보이게 */
+function placeDayTicker(first = null) {
+  const c = $('#ticker .dtk');
+  if (!c || !c.clientWidth) return;
+  const w = c.clientWidth / 7;
+  const sel = startOfDay(S.cursor);
+  const keep = first != null && (sel === S.dtkSel || (sel >= first && sel < first + 7 * DAY));
+  const start = Math.min(Math.max(keep ? first : sow(sel), S.dtkFrom), S.dtkFrom + (DTK_SPAN - 7) * DAY);
+  S.dtkSel = sel;
+  c.scrollLeft = Math.round(((start - S.dtkFrom) / DAY) * w);
+  dtkHead(c);
+}
+/** 띠를 밀면 제목(연·월)을 띠 가운데 날의 달로. 끝에 가까워지면 멈춘 뒤 보이는 날 둘레로 다시 그린다 */
+let dtkTick = 0;
+let dtkTimer = 0;
+function onDtkScroll(ev) {
+  const c = ev.currentTarget;
+  if (dtkTick) return;
+  dtkTick = requestAnimationFrame(() => {
+    dtkTick = 0;
+    if (!c.isConnected) return;
+    dtkHead(c);
+    const idx = Math.round(c.scrollLeft / (c.clientWidth / 7));
+    clearTimeout(dtkTimer);
+    if (idx > 7 && idx < DTK_SPAN - 14) return;
+    // 관성 스크롤 중에 바꾸면 튀므로 멈춘 뒤에
+    dtkTimer = setTimeout(() => {
+      if (!c.isConnected) return;
+      const f = dtkFirstDay();
+      if (f == null) return;
+      S.dtkFrom = sow(f) - 4 * WEEK;
+      S.dtkKeep = f;
+      render();
+    }, 220);
+  });
+}
+function dtkHead(c) {
+  if (S.tickerOpen) return;
+  const w = c.clientWidth / 7;
+  const mid = S.dtkFrom + Math.round(c.scrollLeft / w + 3) * DAY;
+  const mp = P(mid);
+  $('#mTitle').innerHTML = `<span class="y">${mp.y}년</span> <b>${mp.m + 1}월</b>`;
 }
 function d0InWeek(day, weekStart) { return day >= weekStart && day < weekStart + 7 * DAY; }
 
@@ -501,6 +717,7 @@ function toggleTicker(open = !S.tickerOpen) {
   el.classList.toggle('expanded', S.tickerOpen);
   el.querySelector('#tkGrab')?.setAttribute('aria-label', S.tickerOpen ? '달력 접기' : '달력 펼치기');
   syncTickerHead();
+  if (!S.tickerOpen) placeDayTicker(); // 접으면 가로 날짜 띠를 고른 날의 주로
 }
 
 /** 달력 좌우 이동: 펼친 상태는 한 달, 접힌 상태는 한 주 */
@@ -852,9 +1069,10 @@ function timeGridHTML(days) {
     const cls = ['tg-dh', d === today && 'today', d === S.selDay && 'sel', p.dow === 0 && 'sun', p.dow === 6 && 'sat'].filter(Boolean).join(' ');
     return `<button class="${cls}" data-day="${dayKey(d)}"><span class="dow">${WD[p.dow]}</span><span class="dnum">${p.d}</span></button>`;
   }).join('');
+  // 종일 줄: 종일 일정 + 그날 마감인 할 일(오늘 칸에는 마감 지난 것도)
   const allday = days.map((d) => {
     const evs = visibleEvents(d, d + DAY).filter((e) => e.allDay);
-    return `<div class="tg-ad" data-day="${dayKey(d)}">${evs.map((e) => chipHTML(e, true)).join('')}</div>`;
+    return `<div class="tg-ad" data-day="${dayKey(d)}">${evs.map((e) => chipHTML(e, true)).join('')}${gridTasksHTML(d, today)}</div>`;
   }).join('');
   const hours = Array.from({ length: 24 }, (_, h) => `<div class="tg-hl"><span>${h ? fmtHourLabel(h) : ''}</span></div>`).join('');
   const cols = days.map((d) => {
@@ -886,6 +1104,14 @@ function timeGridHTML(days) {
     <div class="tg-row tg-allday"><div class="tg-gutter">종일</div>${allday}</div>
     <div class="tg-scroll"><div class="tg-row tg-body"><div class="tg-hours">${hours}</div>${cols}</div></div>
   </div>`;
+}
+
+/** 일·주·월 그리드 칸의 할 일(체크 상자 + 제목 한 줄). max: 칸에 보일 최대 개수(안 끝낸 것 먼저) */
+function gridTasksHTML(d, today, max = 4) {
+  const tks = dayTasks(d, today);
+  if (!tks.length) return '';
+  const shown = tks.slice(0, max).map((t) => taskRowHTML(t, 'g-task', today)).join('');
+  return shown + (tks.length > max ? `<span class="g-more">할 일 ${tks.length - max}개 더</span>` : '');
 }
 
 /** 짧은 시각: 오전 10시 / 오후 3:30 */
@@ -1010,7 +1236,7 @@ function monthHTML() {
       const cls = ['mv-cell', startOfMonth(d) !== cur && 'other', d === today && 'today', d === S.selDay && 'sel',
         (p.dow === 0 || p.dow === 6) && 'wkend', holiday && 'hol'].filter(Boolean).join(' ');
       // 제목이 한 줄이라 몇 개가 들어갈지는 그린 뒤 fitMonth 가 재서 정한다
-      const shown = evs.filter((e) => !isBar(e)).map((e) => chipHTML(e)).join('');
+      const shown = gridTasksHTML(d, today, 2) + evs.filter((e) => !isBar(e)).map((e) => chipHTML(e)).join('');
       // 달의 첫날은 「12월 1」 회색 알약, 오늘은 빨간 원
       const num = p.d === 1 ? `<span class="mv-date mv-pill">${p.m + 1}월 ${p.d}</span>` : `<span class="mv-date">${p.d}</span>`;
       cells += `<div class="${cls}" data-day="${dayKey(d)}"${extra[i] ? ` data-extra="${extra[i]}"` : ''}><span class="mv-dl">${mvWx(d)}${num}</span>${lanes ? `<span class="mv-sp" style="height:${lanes * BAR_H}px"></span>` : ''}${shown}</div>`;
@@ -1220,24 +1446,28 @@ async function createEvent(e) {
   const saved = await S.store.create(e, cal);
   S.events.push(saved);
   searchPool?.evs.push(saved);
+  saveCache();
   return saved;
 }
 async function updateEvent(e, prevCalendarId) {
   const saved = await S.store.update(e, calById(e.calendarId), prevCalendarId);
   S.events = S.events.map((x) => (x.id === e.id ? saved : x));
   if (searchPool) searchPool.evs = searchPool.evs.map((x) => (x.id === e.id ? saved : x));
+  saveCache();
   return saved;
 }
 async function removeEvent(e) {
   await S.store.remove(e);
   S.events = S.events.filter((x) => x.id !== e.id);
   if (searchPool) searchPool.evs = searchPool.evs.filter((x) => x.id !== e.id);
+  saveCache();
 }
 
 async function guarded(fn) {
   try {
     return await fn();
   } catch (err) {
+    if (isNetErr(err)) { toast('오프라인이라 저장하지 못했습니다. 인터넷이 연결되면 다시 해 주세요'); return null; }
     handleError(err);
     toast(err instanceof AuthError ? '로그인이 필요합니다' : '저장하지 못했습니다');
     return null;
@@ -1377,11 +1607,11 @@ $('#quickForm').addEventListener('submit', async (ev) => {
   S.miniMonth = startOfMonth(S.cursor);
   S.jump = true;
   if (r.recurrence) searchPool = null;
-  await render({ refetch: !!r.recurrence });
+  await render({ refetch: r.recurrence ? 'full' : false });
   flash(saved.id);
   toast(`‘${saved.title}’ 추가 · ${fmtDate(saved.start)}${saved.allDay ? '' : ` ${fmtTime(saved.start)}`}`, {
     label: '실행 취소',
-    run: async () => { await guarded(() => removeEvent(saved)); searchPool = null; render({ refetch: !!r.recurrence }); },
+    run: async () => { await guarded(() => removeEvent(saved)); searchPool = null; render({ refetch: r.recurrence ? 'full' : false }); },
   });
 });
 
@@ -1448,7 +1678,7 @@ function openEditor(e, isNew = false) {
   $('#edCancel').textContent = ro ? '닫기' : '취소';
   const note = $('#edNote');
   note.hidden = !(ro || e.recurringEventId);
-  note.textContent = ro ? '읽기 전용 캘린더의 일정입니다.' : '반복 일정입니다. 저장·삭제할 때 「이 일정만」 또는 「이후 모든 일정」을 고릅니다.';
+  note.textContent = ro ? '읽기 전용 캘린더의 일정입니다.' : '반복 일정입니다. 저장·삭제할 때 「이 일정만」·「이후 모든 일정」·「모든 일정」 중에서 고릅니다.';
   const link = $('#edLink');
   link.hidden = !e.link;
   if (e.link) link.href = e.link;
@@ -1535,22 +1765,65 @@ form.tz.addEventListener('change', () => {
 });
 
 /* ---------- 편집 창: 반복 ---------- */
+// 고르기: 안 함·매일·평일·매주·격주·매월·매년 + 「사용자 지정…」(간격·요일·매월 날짜 방식 편집기)
+const ORDW = { 1: '첫째', 2: '둘째', 3: '셋째', 4: '넷째', 5: '다섯째' };
+const rcDays = $('#rcDays');
+rcDays.innerHTML = [1, 2, 3, 4, 5, 6, 0].map((d) => `<button type="button" class="rc-d${d === 0 ? ' sun' : d === 6 ? ' sat' : ''}" data-rcd="${d}" aria-pressed="false">${WD[d]}</button>`).join('');
+/** 그 날이 그 달 몇째 요일인지(n), 마지막 요일인지 */
+const nthOfDay = (ts) => { const p = P(ts); return { n: Math.ceil(p.d / 7), last: p.d + 7 > P(T(p.y, p.m + 1, 0)).d, dow: p.dow, d: p.d }; };
 function setRepeatFields(rule, start) {
   const kind = presetOf(rule, start);
-  const custom = kind === 'custom' ? `<option value="custom">${esc(describeRule({ ...rule, until: null, count: null }, start))}</option>` : '';
-  form.repeat.innerHTML = REPEAT_OPTIONS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('') + custom;
+  form.repeat.innerHTML = [...REPEAT_OPTIONS, ['custom', '사용자 지정…']].map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('');
   form.repeat.value = kind;
   editing.customRule = kind === 'custom' ? rule : null;
+  editing.rcTouched = false;
+  fillCustom(rule || presetRule('weekly', start), start);
   form.repeatEnd.value = rule?.count ? 'count' : rule?.until != null ? 'until' : 'never';
   form.repeatUntil.value = dayKey(rule?.until != null ? rule.until : start + 30 * DAY);
   form.repeatCount.value = String(rule?.count || 10);
   syncRepeat();
 }
+/** 사용자 지정 편집기 칸을 규칙으로 채운다 */
+function fillCustom(rule, start) {
+  form.rcFreq.value = rule.freq;
+  form.rcInterval.value = String(rule.interval || 1);
+  const days = rule.freq === 'WEEKLY' && rule.byDay.length ? rule.byDay.filter((d) => !d.n).map((d) => d.dow) : [P(start).dow];
+  rcDays.querySelectorAll('[data-rcd]').forEach((b) => b.setAttribute('aria-pressed', String(days.includes(+b.dataset.rcd))));
+  const nth = rule.freq === 'MONTHLY' ? rule.byDay.find((d) => d.n) : null;
+  fillMonthly(start, nth ? (nth.n < 0 ? 'last' : 'nth') : 'day');
+}
+/** 매월 날짜 방식: 「매월 8일」 / 「둘째 화요일」 / 「마지막 화요일」(시작 날짜에 맞춰 글자를 바꾼다) */
+function fillMonthly(start, want = form.rcMonthly.value || 'day') {
+  const x = nthOfDay(start);
+  const opts = [['day', `매월 ${x.d}일`]];
+  if (x.n <= 4) opts.push(['nth', `매월 ${ORDW[x.n]} ${WD[x.dow]}요일`]);
+  if (x.last) opts.push(['last', `매월 마지막 ${WD[x.dow]}요일`]);
+  form.rcMonthly.innerHTML = opts.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('');
+  form.rcMonthly.value = opts.some(([v]) => v === want) ? want : 'day';
+}
+/** 사용자 지정 편집기 칸 → 규칙(끝 제외) */
+function readCustom(start) {
+  const freq = form.rcFreq.value;
+  const r = { freq, interval: Math.max(1, Math.min(99, Math.round(+form.rcInterval.value) || 1)), byDay: [], byMonthDay: null };
+  const x = nthOfDay(start);
+  if (freq === 'WEEKLY') {
+    const on = [...rcDays.querySelectorAll('[aria-pressed=true]')].map((b) => +b.dataset.rcd);
+    r.byDay = (on.length ? on : [x.dow]).map((dow) => ({ dow, n: 0 }));
+  } else if (freq === 'MONTHLY') {
+    const m = form.rcMonthly.value;
+    if (m === 'nth' && x.n <= 4) r.byDay = [{ dow: x.dow, n: x.n }];
+    else if (m === 'last') r.byDay = [{ dow: x.dow, n: -1 }];
+  }
+  return r;
+}
 /** 편집 창 칸 → 반복 규칙(없으면 null) */
 function readRule(start) {
   const kind = form.repeat.value;
-  let r = kind === 'none' ? null : kind === 'custom' ? { ...editing.customRule } : presetRule(kind, start);
-  if (!r) return null;
+  let r;
+  if (kind === 'none') return null;
+  // 구글에서 만든 특수 규칙(BYSETPOS 등)은 편집기를 건드리지 않았으면 그대로 둔다
+  if (kind === 'custom') r = editing.customRule?.unknown && !editing.rcTouched ? { ...editing.customRule } : readCustom(start);
+  else r = presetRule(kind, start);
   delete r.until; delete r.count;
   r.until = null; r.count = null;
   if (form.repeatEnd.value === 'until' && form.repeatUntil.value) r.until = fromDayKey(form.repeatUntil.value) + DAY - 1;
@@ -1559,15 +1832,37 @@ function readRule(start) {
 }
 function syncRepeat() {
   const on = form.repeat.value !== 'none';
+  const custom = form.repeat.value === 'custom';
   $('#edRepEnd').hidden = !on;
+  $('#edRepCustom').hidden = !custom;
   form.repeatUntil.hidden = form.repeatEnd.value !== 'until';
   form.repeatCount.hidden = form.repeatEnd.value !== 'count';
+  const start = form.sDate.value ? readWhen().start : null;
+  if (custom) {
+    $('#rcDaysRow').hidden = form.rcFreq.value !== 'WEEKLY';
+    $('#rcMonthRow').hidden = form.rcFreq.value !== 'MONTHLY';
+    if (start != null) fillMonthly(start);
+    $('#rcWarn').hidden = !editing?.customRule?.unknown;
+  }
   const t = $('#edRepText');
   t.hidden = !on;
-  if (on && form.sDate.value) { const { start } = readWhen(); const r = readRule(start); t.textContent = `↻ ${describeRule(r, start)}`; }
+  if (on && start != null) { const r = readRule(start); t.textContent = `↻ ${describeRule(r, start)}`; }
 }
 ['repeat', 'repeatEnd', 'repeatUntil', 'repeatCount'].forEach((n) => form[n].addEventListener('change', () => { if (editing) editing.repTouched = true; syncRepeat(); }));
 form.repeatCount.addEventListener('input', syncRepeat);
+form.repeat.addEventListener('change', () => {
+  // 「사용자 지정…」을 처음 고르면 시작 날짜 기준 매주(그 요일)부터 고친다
+  if (form.repeat.value === 'custom' && editing && !editing.customRule) { const { start } = readWhen(); fillCustom(presetRule('weekly', start), start); syncRepeat(); }
+});
+['rcFreq', 'rcInterval', 'rcMonthly'].forEach((n) => ['change', 'input'].forEach((t) => form[n].addEventListener(t, () => { if (editing) { editing.repTouched = true; editing.rcTouched = true; } syncRepeat(); })));
+rcDays.addEventListener('click', (ev) => {
+  const b = ev.target.closest('[data-rcd]');
+  if (!b || form.repeat.disabled) return;
+  b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
+  if (editing) { editing.repTouched = true; editing.rcTouched = true; }
+  syncRepeat();
+});
+form.sDate.addEventListener('change', syncRepeat);
 
 /* ---------- 편집 창: 알림 여러 개(구글은 다섯 개까지) ---------- */
 const alertSels = () => [...$('#edAlerts').querySelectorAll('.al-sel')];
@@ -1822,21 +2117,25 @@ form.addEventListener('submit', async (ev) => {
     let saved;
     let refetch = false;
     if (isNew) {
-      if (newRec) { e.recurrence = newRec; refetch = true; }
+      if (newRec) { e.recurrence = newRec; refetch = 'full'; }
       saved = await guarded(() => createEvent(e));
     } else if (orig.recurringEventId) {
-      // 반복 회차: 이 일정만 / 이후 모든 일정
+      // 반복 회차: 이 일정만 / 이후 모든 일정 / 모든 일정
       const mode = await ask({
         title: '반복 일정 저장',
-        msg: recChanged ? '반복 규칙을 바꾸면 이 일정부터 이후 모든 일정에 적용됩니다.' : '어느 일정에 저장할까요?',
-        items: recChanged ? [{ label: '이후 모든 일정에 저장', value: 'following' }]
-          : [{ label: '이 일정만 저장', value: 'one' }, { label: '이후 모든 일정에 저장', value: 'following' }],
+        msg: recChanged ? '반복 규칙을 바꿨습니다. 이 일정부터 또는 처음부터 모든 일정에 적용합니다.' : '어느 일정에 저장할까요?',
+        items: [
+          ...(recChanged ? [] : [{ label: '이 일정만 저장', value: 'one' }]),
+          { label: '이후 모든 일정에 저장', value: 'following' },
+          { label: '모든 일정에 저장', value: 'all' },
+        ],
       });
       if (!mode) return;
       if (mode === 'one') saved = await guarded(() => updateEvent(e, orig.calendarId));
-      else { saved = await saveFollowing(orig, e, newRec); refetch = true; }
+      else if (mode === 'all') { saved = await saveAll(orig, e, newRec, recChanged); refetch = 'full'; }
+      else { saved = await saveFollowing(orig, e, newRec); refetch = 'full'; }
     } else {
-      if (recChanged) { e.recurrence = newRec || []; refetch = true; }
+      if (recChanged) { e.recurrence = newRec || []; refetch = 'full'; }
       saved = await guarded(() => updateEvent(e, orig.calendarId));
     }
     if (!saved) return;
@@ -1873,6 +2172,33 @@ async function saveFollowing(orig, e, newRec) {
   });
 }
 
+/** 반복 일정 「모든 일정」 저장: 원본(첫 회차)을 고친다. 시각·날짜는 이 회차에서 옮긴 만큼 원본도 옮긴다.
+ *  반복을 끄면 원본을 지우고 첫 회차 자리에 단일 일정을 만든다. 따로 고친 회차(예외)는 구글이 그대로 둔다 */
+async function saveAll(orig, e, newRec, recChanged) {
+  return guarded(async () => {
+    const m = editing.master || await S.store.get(orig.calendarId, orig.recurringEventId, calById(orig.calendarId));
+    const calendarId = m.calendarId || orig.calendarId;
+    // 날짜는 옮긴 날 수만큼, 시각은 새 시각으로(종일↔시간 일정 바꿈도 같은 식)
+    const shiftDays = Math.round((startOfDay(e.start) - startOfDay(orig.start)) / DAY);
+    const start = startOfDay(m.start) + shiftDays * DAY + (e.allDay ? 0 : e.start - startOfDay(e.start));
+    const body = { ...copyOf(e), id: m.id, calendarId, start, end: start + (e.end - e.start) };
+    if (e.attendeesChanged) { body.attendees = e.attendees; body.attendeesChanged = true; }
+    if (!newRec) {
+      await S.store.remove({ ...m, calendarId });
+      return S.store.create(body, calById(calendarId));
+    }
+    let rec = recChanged ? newRec : null;
+    // 매주 한 요일 규칙인데 날짜를 옮겼으면 요일도 같이 옮긴다(규칙을 직접 바꾼 경우는 그대로)
+    if (!rec && shiftDays) {
+      const r = ruleOf(m.recurrence);
+      if (r && !r.unknown && r.freq === 'WEEKLY' && r.byDay.length === 1 && r.byDay[0].dow === P(m.start).dow) {
+        rec = [buildRRule({ ...r, byDay: [{ dow: P(start).dow, n: 0 }] }, e.allDay)];
+      }
+    }
+    return S.store.update({ ...body, ...(rec ? { recurrence: rec } : {}) }, calById(calendarId), calendarId);
+  });
+}
+
 /** 삭제(확인 후) + 되돌리기. 편집 창·오른쪽 클릭 메뉴가 같이 쓴다 */
 async function deleteEvent(e) {
   if (e.readOnly) { toast('읽기 전용 캘린더의 일정은 지울 수 없습니다'); return false; }
@@ -1882,20 +2208,32 @@ async function deleteEvent(e) {
     title: '삭제할까요?',
     msg: `‘${e.title}’ · ${eventText(e, false).split('\n')[1]}${e.recurringEventId ? '\n반복 일정입니다.' : ''}`,
     items: e.recurringEventId
-      ? [{ label: '이 일정만 삭제', value: 'one', danger: true }, { label: '이후 모든 일정 삭제', value: 'following', danger: true }]
+      ? [{ label: '이 일정만 삭제', value: 'one', danger: true }, { label: '이후 모든 일정 삭제', value: 'following', danger: true },
+        { label: '모든 일정 삭제', value: 'all', danger: true }]
       : [{ label: '삭제', value: 'one', danger: true }],
     check: guests ? '참석자에게 취소 메일 보내기' : '',
   });
   if (!mode) return false;
   const notify = guests && askChecked();
+  if (mode === 'all') {
+    const info = await guarded(() => S.store.removeSeries({ ...e, notify }));
+    if (!info) return false;
+    searchPool = null;
+    await render({ refetch: 'full' });
+    toast('반복 일정을 모두 삭제했습니다', {
+      label: '되돌리기',
+      run: async () => { await guarded(() => S.store.restoreSeries(e, info)); searchPool = null; render({ refetch: 'full' }); },
+    });
+    return true;
+  }
   if (mode === 'following') {
     const info = await guarded(() => S.store.removeFollowing(e));
     if (!info) return false;
     searchPool = null;
-    await render({ refetch: true });
+    await render({ refetch: 'full' });
     toast(info.deletedAll ? '반복 일정을 모두 삭제했습니다' : '이 일정부터 이후 반복을 삭제했습니다', info.masterId ? {
       label: '되돌리기',
-      run: async () => { await guarded(() => S.store.setRecurrence(e.calendarId, info.masterId, info.prev)); searchPool = null; render({ refetch: true }); },
+      run: async () => { await guarded(() => S.store.setRecurrence(e.calendarId, info.masterId, info.prev)); searchPool = null; render({ refetch: 'full' }); },
     } : null);
     return true;
   }
@@ -1905,7 +2243,7 @@ async function deleteEvent(e) {
   toast('일정을 삭제했습니다', {
     label: '되돌리기',
     run: e.recurringEventId
-      ? async () => { await guarded(() => S.store.restoreInstance(e)); searchPool = null; render({ refetch: true }); }
+      ? async () => { await guarded(() => S.store.restoreInstance(e)); searchPool = null; render({ refetch: 'full' }); }
       : async () => { await guarded(() => createEvent({ ...copyOf(e), ...(e.attendees ? { attendees: e.attendees, attendeesChanged: true } : {}) })); render(); },
   });
   return true;
@@ -2577,16 +2915,17 @@ $('#addBtn').onclick = () => {
 let swipe = null;
 let swallowClickUntil = 0;
 const tickerEl = $('#ticker');
-tickerEl.addEventListener('pointerdown', (ev) => { swipe = { x: ev.clientX, y: ev.clientY }; });
+tickerEl.addEventListener('pointerdown', (ev) => { swipe = { x: ev.clientX, y: ev.clientY, dtk: !!ev.target.closest('.dtk') }; });
 tickerEl.addEventListener('pointercancel', () => { swipe = null; });
 tickerEl.addEventListener('pointerup', (ev) => {
   if (!swipe) return;
+  const swipe0 = swipe;
   const dx = ev.clientX - swipe.x;
   const dy = ev.clientY - swipe.y;
   swipe = null;
   if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.2) {
     swallowClickUntil = Date.now() + 400;
-    tickerStep(dx < 0 ? 1 : -1);
+    if (!swipe0.dtk) tickerStep(dx < 0 ? 1 : -1); // 가로 날짜 띠는 스스로 옆으로 밀린다
   } else if (Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx)) {
     swallowClickUntil = Date.now() + 400;
     toggleTicker(dy > 0);
@@ -2634,6 +2973,8 @@ document.addEventListener('click', async (ev) => {
   if (act === 'connect') { toast('config.js 에 구글 클라이언트 ID를 넣으면 연결됩니다 (SETUP.md 참고)'); return; }
   if (act === 'logout') {
     if (!confirm('구글 캘린더 연결을 해제할까요?')) return;
+    clearTimeout(cacheTimer);
+    await cacheClear(); // 이 기기에 저장해 둔 일정·할 일도 지운다
     await logout();
     location.reload();
     return;
@@ -2687,7 +3028,7 @@ document.addEventListener('click', async (ev) => {
   const dayEl = t.closest('[data-day]');
   if (!dayEl) return;
   const d = fromDayKey(dayEl.dataset.day);
-  if (dayEl.classList.contains('mc-day') || dayEl.classList.contains('tk-day')) {
+  if (dayEl.classList.contains('mc-day') || dayEl.classList.contains('tk-day') || dayEl.classList.contains('dtk-day')) {
     selectDay(d);
   } else if (dayEl.classList.contains('tg-dh')) {
     // 한 번 누르면 고르기, 두 번 누르면 그날 일 보기
@@ -3735,11 +4076,30 @@ $('#qsPaste').addEventListener('click', async () => {
 /* ---------- 시작 ---------- */
 
 async function start() {
+  // 기기 저장본(이전에 받은 일정)이 있으면 먼저 읽어 둔다
+  const cached = useGoogle && wasLinked() ? await loadCache() : false;
   if (useGoogle && !getToken()) {
     const silentTried = sessionStorage.getItem('nanal.silentTried');
+    // 오프라인이면 로그인 화면으로 가지 않고 저장본을 보인다
+    if (cached && !navigator.onLine) {
+      setOffline('offline');
+      placeAccount();
+      await render({ noFetch: true });
+      initNotif();
+      return;
+    }
     if (wasLinked() && !silentTried && !redirect?.error) {
       sessionStorage.setItem('nanal.silentTried', '1');
       beginLogin(CONFIG.clientId, { silent: true });
+      return;
+    }
+    // 조용한 재로그인이 안 됐어도 저장본이 있으면 보여 주고 「다시 연결」 띠를 띄운다
+    const silentFail = !redirect?.error || /interaction_required|login_required|consent_required/.test(redirect.error);
+    if (cached && silentFail) {
+      setOffline('auth');
+      placeAccount();
+      await render({ noFetch: true });
+      initNotif();
       return;
     }
     S.needsLogin = true;
@@ -3759,7 +4119,10 @@ async function start() {
     if (redirect.ok && useGoogle && !hasTasksScope()) localStorage.setItem(K_ASK, '1');
   }
   placeAccount();
-  await render();
+  if (!navigator.onLine && !S.needsLogin) setOffline('offline');
+  // 저장본을 곧바로 그리고, 이어서 바뀐 것만 받아 다시 그린다
+  if (cached && !S.needsLogin) await render({ noFetch: true });
+  await render({ refetch: cached && !S.needsLogin });
   loadWeather();
   if (resume && Date.now() - (resume.at || 0) < 30 * 60e3) await resumeFeature(resume);
   initNotif();

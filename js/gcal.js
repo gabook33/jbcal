@@ -249,6 +249,8 @@ export class AuthError extends Error {}
 export class ScopeError extends Error {
   constructor(msg, scopes = []) { super(msg); this.scopes = scopes; }
 }
+/** 변경분 받기: 구글이 410 Gone 을 줌(syncToken 만료 → 전체 다시 받기) */
+export class SyncGoneError extends Error {}
 /** 할 일: 구글 클라우드 프로젝트에서 Tasks API 가 꺼져 있음 */
 export class ApiDisabledError extends Error {}
 
@@ -266,6 +268,7 @@ async function call(path, { method = 'GET', body, raw, headers = {}, query, base
     localStorage.removeItem(K_TOKEN);
     throw new AuthError('로그인이 만료되었습니다');
   }
+  if (res.status === 410 && query?.syncToken) throw new SyncGoneError('syncToken 만료');
   if (!res.ok) {
     let msg = `${res.status}`;
     let err = null;
@@ -321,6 +324,52 @@ export const googleStore = {
     }));
     return lists.flat();
   },
+  /**
+   * 한 캘린더 동기화. st = 지난번 {token, from, to}.
+   * - token 이 있고 범위가 같으면 변경분만(syncToken): {full:false, changed, removed, token}
+   * - 처음이거나 범위가 바뀌었거나 구글이 410(토큰 만료)을 주면 그 범위 전체: {full:true, items, token}
+   * 전체 받기는 timeMin·timeMax 로 범위를 정하고, 그 응답 마지막 쪽의 nextSyncToken 을 다음 변경분 받기에 쓴다.
+   * (orderBy 를 주면 구글이 nextSyncToken 을 주지 않으므로 정렬은 앱에서 한다)
+   */
+  async syncEvents(cal, from, to, st = null) {
+    const path = `/calendars/${enc(cal.id)}/events`;
+    if (st?.token && st.from === from && st.to === to) {
+      try {
+        const changed = [];
+        const removed = [];
+        let pageToken;
+        let token = null;
+        do {
+          const r = await call(path, { query: { syncToken: st.token, singleEvents: 'true', maxResults: 2500, timeZone: TZ, ...(pageToken ? { pageToken } : {}) } });
+          for (const e of r.items || []) {
+            if (e.status === 'cancelled') removed.push(e.id);
+            else changed.push(fromGoogle(e, cal));
+          }
+          pageToken = r.nextPageToken;
+          token = r.nextSyncToken || token;
+        } while (pageToken);
+        return { full: false, changed, removed, token, from, to };
+      } catch (err) {
+        if (!(err instanceof SyncGoneError)) throw err;
+        // 410: 토큰이 만료됐다 → 아래에서 전체를 다시 받는다
+      }
+    }
+    const items = [];
+    let pageToken;
+    let token = null;
+    do {
+      const r = await call(path, {
+        query: {
+          timeMin: new Date(from).toISOString(), timeMax: new Date(to).toISOString(),
+          singleEvents: 'true', maxResults: 2500, timeZone: TZ, ...(pageToken ? { pageToken } : {}),
+        },
+      });
+      items.push(...(r.items || []).filter((e) => e.status !== 'cancelled').map((e) => fromGoogle(e, cal)));
+      pageToken = r.nextPageToken;
+      token = r.nextSyncToken || token;
+    } while (pageToken);
+    return { full: true, items, token, from, to };
+  },
   async create(e, cal) {
     const r = await call(`/calendars/${enc(e.calendarId)}/events`, { method: 'POST', body: toGoogle(e), query: writeQuery(e) });
     return fromGoogle(r, cal);
@@ -355,6 +404,16 @@ export const googleStore = {
     const prev = master.recurrence || [];
     await call(path, { method: 'PATCH', body: { recurrence: truncateBefore(prev, e.originalStart ?? e.start, !!master.start.date) }, query: { sendUpdates: 'none' } });
     return { masterId: master.id, prev };
+  },
+  /** 반복 일정 「모든 일정」 삭제: 원본을 지운다(회차·예외도 함께 사라진다) */
+  async removeSeries(e) {
+    const masterId = e.recurringEventId || e.id;
+    await call(`/calendars/${enc(e.calendarId)}/events/${enc(masterId)}`, { method: 'DELETE', query: { sendUpdates: e.notify ? 'all' : 'none' } });
+    return { masterId };
+  },
+  /** 「모든 일정」 삭제 되돌리기: 지운 원본을 다시 확정 상태로(구글은 지운 일정을 한동안 취소 상태로 보관한다) */
+  async restoreSeries(e, info) {
+    await call(`/calendars/${enc(e.calendarId)}/events/${enc(info.masterId)}`, { method: 'PATCH', body: { status: 'confirmed' }, query: { sendUpdates: 'none' } });
   },
   /** 반복 원본 규칙 바꾸기(「이후 모두」 되돌리기) */
   async setRecurrence(calendarId, masterId, recurrence) {

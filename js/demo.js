@@ -159,7 +159,16 @@ export const demoStore = {
     const { notify, addMeet, recurring, readOnly, ...rest } = e;
     void notify; void recurring; void readOnly;
     const ne = { ...rest, ...(addMeet && !e.meet ? { meet: 'https://meet.google.com/demo-meet-link' } : {}) };
-    if (evs.some((x) => x.id === e.id)) save(evs.map((x) => (x.id === e.id ? ne : x)));
+    const old = evs.find((x) => x.id === e.id);
+    if (old?.recurrence) {
+      // 반복 원본은 구글 PATCH 처럼 보내지 않은 칸(반복 규칙·뺀 회차)을 그대로 둔다.
+      // 원본 시작을 옮기면 따로 고친 회차·뺀 회차의 「원래 시작」도 같이 옮겨 회차와 짝이 맞게 한다
+      const shift = ne.start - old.start;
+      const m = { ...old, ...ne, ...(shift ? { exdates: (old.exdates || []).map((t) => t + shift) } : {}) };
+      save(evs.map((x) => (x.id === e.id ? m : shift && x.recurringEventId === e.id ? { ...x, originalStart: x.originalStart + shift } : x)));
+      return { ...m, recurring: true };
+    }
+    if (old) save(evs.map((x) => (x.id === e.id ? ne : x)));
     else save([...evs, ne]); // 처음 고친 반복 회차 → 예외로 저장
     return { ...ne, ...(ne.recurringEventId || ne.recurrence ? { recurring: true } : {}) };
   },
@@ -185,6 +194,18 @@ export const demoStore = {
     save(evs.filter((x) => !(x.recurringEventId === m.id && x.originalStart >= cut))
       .map((x) => (x.id === m.id ? { ...x, recurrence: truncateBefore(prev, cut, m.allDay) } : x)));
     return { masterId: m.id, prev };
+  },
+  /** 반복 일정 「모든 일정」 삭제: 원본과 따로 고친 회차를 지우고, 되돌리기용으로 지운 것을 돌려준다 */
+  async removeSeries(e) {
+    const evs = load();
+    const mid = e.recurringEventId || e.id;
+    const gone = evs.filter((x) => x.id === mid || x.recurringEventId === mid);
+    save(evs.filter((x) => !gone.includes(x)));
+    return { masterId: mid, gone };
+  },
+  async restoreSeries(e, info) {
+    const evs = load();
+    save([...evs, ...(info.gone || []).filter((g) => !evs.some((x) => x.id === g.id))]);
   },
   async setRecurrence(calendarId, masterId, recurrence) {
     save(load().map((x) => (x.id === masterId ? { ...x, recurrence } : x)));
