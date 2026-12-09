@@ -20,7 +20,17 @@
   <link rel="stylesheet" href="css/styles.css">
   <script>
     // 글자 크기(이 기기 설정)를 첫 화면부터 적용한다. 설정이 없으면 기본(1배) = JB 폰과 같은 크기
-    try { var fs = parseFloat(localStorage.getItem('nanal.textScale')); if (fs > 0.5 && fs < 2) document.documentElement.style.setProperty('--fs', fs); } catch (e) {}
+    // v19: 「작게」는 0.87배(v16~v18의 0.9를 옮김). 작게일 때 아이폰은 입력칸도 작게 하고 대신 확대(maximum-scale)를 막는다
+    try {
+      var fs = parseFloat(localStorage.getItem('nanal.textScale'));
+      if (fs === 0.9) { fs = 0.87; localStorage.setItem('nanal.textScale', '0.87'); }
+      if (fs > 0.5 && fs < 2) document.documentElement.style.setProperty('--fs', fs);
+      if (fs < 1 && (/iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))) {
+        document.documentElement.classList.add('fs-noz');
+        var vp = document.querySelector('meta[name=viewport]');
+        vp.content += ', maximum-scale=1';
+      }
+    } catch (e) {}
   </script>
 </head>
 <body>
@@ -105,7 +115,7 @@
           <label class="cs-row">주 번호 표시 <input type="checkbox" id="weekNumChk"></label>
           <label class="cs-row">글자 크기
             <select id="textScaleSel" aria-label="글자 크기(이 기기)">
-              <option value="0.9">작게</option><option value="1">보통(기본)</option><option value="1.1">크게</option><option value="1.2">아주 크게</option>
+              <option value="0.87">작게</option><option value="1">보통(기본)</option><option value="1.1">크게</option>
             </select>
           </label>
           <div class="cs-row">버전 <span class="cs-ver"><span data-ver></span> <span id="verState"></span></span></div>

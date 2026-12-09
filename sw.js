@@ -2,7 +2,7 @@
 // 경로는 상대 경로라 GitHub Pages 하위 경로(/jbcal/)에서도 같다.
 // 구글 API·로그인 요청은 건드리지 않는다(항상 네트워크).
 // 판을 올릴 때는 VERSION 과 version.json·js/version.js 를 같이 바꾼다. VERSION 이 바뀌어야 새 파일을 한 벌로 다시 받는다.
-const VERSION = 'jbs-calendar-v18';
+const VERSION = 'jbs-calendar-v19';
 const SHELL = [
   './', 'index.html', 'config.js', 'manifest.webmanifest', 'css/styles.css',
   'js/app.js', 'js/time.js', 'js/nlp.js', 'js/gcal.js', 'js/demo.js', 'js/tasks.js', 'js/recur.js', 'js/extras.js', 'js/travel.js', 'js/version.js', 'js/contrast.js', 'js/cache.js',

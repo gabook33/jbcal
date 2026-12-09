@@ -4216,16 +4216,27 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { cv
 
 // 글자 크기(이 기기). 기본 1배 = JB 폰과 같은 크기
 const VIEW_KEYS = [K_FS, K_VIEW, K_TK, K_WKNUM]; // 「보기 설정 기본값으로」가 지우는 것(캘린더·일정 자료는 그대로)
+// 작게(0.87)·보통(1)·크게(1.1). 예전에 고른 「아주 크게」(1.2)는 그 기기에서만 목록에 남긴다
+const IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+function setNoZoom(v) {
+  // 아이폰은 16px 미만 입력칸을 누르면 화면을 확대한다. 「작게」일 때만 확대를 막고 입력칸도 작게 한다(index.html 머리와 같은 규칙)
+  const on = IS_IOS && v < 1;
+  document.documentElement.classList.toggle('fs-noz', on);
+  const vp = document.querySelector('meta[name=viewport]');
+  if (vp) vp.content = vp.content.replace(/,\s*maximum-scale=1/, '') + (on ? ', maximum-scale=1' : '');
+}
 function setTextScale(v) {
   if (!v || v === 1) { localStorage.removeItem(K_FS); document.documentElement.style.removeProperty('--fs'); } else {
     localStorage.setItem(K_FS, String(v));
     document.documentElement.style.setProperty('--fs', v);
   }
+  setNoZoom(v || 1);
   syncViewUI();
 }
 function syncViewUI() {
   const fs = parseFloat(localStorage.getItem(K_FS)) || 1;
   const sel = $('#textScaleSel');
+  if (fs === 1.2 && ![...sel.options].some((o) => +o.value === 1.2)) sel.add(new Option('아주 크게', '1.2'));
   sel.value = [...sel.options].some((o) => +o.value === fs) ? String(fs) : '1';
   $('#viewReset').hidden = !VIEW_KEYS.some((k) => localStorage.getItem(k) !== null);
 }
@@ -4233,6 +4244,7 @@ $('#textScaleSel').addEventListener('change', (ev) => { setTextScale(+ev.target.
 $('#viewReset').addEventListener('click', () => {
   VIEW_KEYS.forEach((k) => localStorage.removeItem(k));
   document.documentElement.style.removeProperty('--fs');
+  setNoZoom(1);
   toast('보기 설정을 기본값으로 돌렸습니다');
   setTimeout(() => location.reload(), 600);
 });
